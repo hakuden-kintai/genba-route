@@ -94,6 +94,11 @@ ol.result li{display:grid;grid-template-columns:34px 1fr auto;gap:8px;align-item
 .caution{margin:0 0 10px;padding:8px 10px;border:1px solid var(--warn);border-radius:8px;color:var(--warn);font-size:14px;font-weight:700;line-height:1.6}
 .caution b{color:var(--warn);text-decoration:underline}
 .reverse{width:100%;margin:0 0 10px;padding:10px;font-weight:700;color:var(--accent);border-color:var(--accent)}
+.ctl{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:6px}
+.ctl select{font:inherit;font-size:13px;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:5px 6px}
+.lock{font-size:13px;padding:5px 10px}
+.lock.on{background:var(--am);border-color:var(--am);color:#fff;font-weight:700}
+ol.result li.locked{background:color-mix(in srgb, var(--am) 10%, transparent);border-radius:8px}
 .manual{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:13px;color:var(--warn);font-weight:700;margin:0 0 8px}
 .manual button{font-size:13px;padding:5px 10px;color:var(--fg);font-weight:400}
 a.nav{text-align:center;background:var(--accent);color:var(--accent-fg);text-decoration:none;padding:6px 10px;border-radius:8px;font-size:13px;font-weight:700;white-space:nowrap}
@@ -241,12 +246,8 @@ $("add").onclick = addSite;
 $("refresh").onclick = () => location.replace(location.pathname + "?v=" + Date.now());
 $("job_d").onchange = $("job_a").onchange = () => renderSites();
 $("reset").onclick = () => { cur.order = cur.best.slice(); render(false); };
-// 逆回り：回る順番をひっくり返す。「1件目にする」の現場があれば、その現場は1件目のまま残りをひっくり返す
-$("reverse").onclick = () => {
-  const o = cur.order, head = cur.list[o[0]].fix ? 1 : 0;
-  cur.order = [...o.slice(0, head), ...o.slice(head).reverse()];
-  render(false);
-};
+// 逆回り：鍵のない現場だけ順番をひっくり返す（鍵の現場はその位置のまま）
+$("reverse").onclick = () => { placeFree(freeList().reverse()); render(false); };
 
 // 現在地モード。GPSを使うので出発地の住所欄は隠す
 function applyHere(){
@@ -432,10 +433,26 @@ function finishOf(order){
   for (const k of order){ t = step(prev ? t + cur.dur[prev][k+1] / 60 : cur.first, cur.list[k]).leave; prev = k + 1; }
   return t + (cur.end >= 0 ? cur.dur[prev][cur.end] / 60 : 0);
 }
-function move(n, dir){
-  const o = cur.order, m = n + dir;
-  if (m < 0 || m >= o.length) return;
-  [o[n], o[m]] = [o[m], o[n]];
+// 鍵の現場の位置 {位置: 現場}
+const lockMap = () => { const m = {}; cur.order.forEach((k, p) => { if (cur.locks.has(k)) m[p] = k; }); return m; };
+const freeList = () => cur.order.filter(k => !cur.locks.has(k));
+// 鍵のない現場だけを並べた arr を、鍵のない位置に前から入れる
+function placeFree(arr){ const m = lockMap(); let i = 0; cur.order = cur.order.map((k, p) => p in m ? k : arr[i++]); }
+// n番目（0から）の現場を target番目へ。鍵の現場は動かさず、動かせない
+function moveTo(n, target){
+  const m = lockMap();
+  if (n in m || target in m || n === target) return;
+  const freePos = cur.order.map((_, p) => p).filter(p => !(p in m));
+  const arr = freeList(), k = arr.splice(freePos.indexOf(n), 1)[0];
+  arr.splice(freePos.indexOf(target), 0, k);
+  placeFree(arr); render(false);
+}
+// ▲▼は鍵の現場を飛び越えて、となりの動かせる位置へ
+const nextFree = (n, dir) => { const m = lockMap(); let t = n + dir; while (t in m) t += dir; return t >= 0 && t < cur.order.length ? t : -1; };
+function move(n, dir){ const t = nextFree(n, dir); if (t >= 0) moveTo(n, t); }
+function toggleLock(k){
+  if (cur.locks.has(k)) cur.locks.delete(k); else cur.locks.add(k);
+  cur.best = solve(cur.raw, cur.list, cur.end, cur.first, lockMap()); // 鍵を守ったうえでの最短
   render(false);
 }
 
@@ -456,8 +473,10 @@ function step(t, s){
 // （PMの現場に早く着きすぎて待つより、先に別の現場を片付ける順番が選ばれる）
 // dur は秒、時刻は分。end は最終目的地の番号（なければ -1）
 // first は1件目に着く時刻。1件目はどの現場でもその時刻に着くとして（出発はそこから逆算）組む
-function solve(dur, list, end, first){
-  const fixed = list.findIndex(s => s.fix);
+// lockAt は {位置: 現場の番号}。その位置にはその現場しか置かない（鍵）。渡さなければ「1件目にする」の現場を1件目に固定
+function solve(dur, list, end, first, lockAt){
+  if (!lockAt){ lockAt = {}; const fixed = list.findIndex(s => s.fix); if (fixed >= 0) lockAt[0] = fixed; }
+  const lockedSites = new Set(Object.values(lockAt));
   const n = list.length, LATE = 1e6, DRIVE = 0.2 / 60;
   const score = (t, late, drive) => late * LATE + t + drive * DRIVE;
   let best = Infinity, bestOrder = [];
@@ -471,7 +490,8 @@ function solve(dur, list, end, first){
     }
     for (let j = 0; j < n; j++){
       if (used[j]) continue;
-      if (!order.length && fixed >= 0 && j !== fixed) continue; // 1件目が決まっているとき
+      const at = lockAt[order.length];
+      if (at != null ? j !== at : lockedSites.has(j)) continue; // 鍵の位置には鍵の現場だけ
       const d = dur[pos][j+1], r = step(order.length ? t + d / 60 : first, list[j]);
       used[j] = true; order.push(j);
       dfs(j + 1, r.leave, late + r.late, drive + d);
@@ -540,7 +560,9 @@ $("go").onclick = async () => {
     });
     // 順番は繰り上げる前の時間で決める（繰り上げた時間で決めると、1分で行ける近い現場どうしも10分に見えて、続けて回らなくなる）
     const order = solve(raw, list, end, first);
-    cur = {start: here ? start : p0.full, dest: destFull, order, best: order.slice(), list, dur, dist, pts, end, first};
+    const fixed = list.findIndex(s => s.fix);
+    cur = {start: here ? start : p0.full, dest: destFull, order, best: order.slice(), list, dur, raw, dist, pts, end, first,
+      locks: new Set(fixed >= 0 ? [fixed] : [])}; // 鍵をかけた現場。「1件目にする」の現場は最初から鍵
     render(true);
   } catch(e){
     $("msg").textContent = (e && e.message) ? e.message : "計算できませんでした。";
@@ -574,13 +596,23 @@ function show(start, dest, order, list, dur, dist, pts, end, scroll){
     if (r.tell) tell = el("div", {className: "tell"}, "お客様へ ", el("b", {textContent: r.tell}));
     const body = el("div", {}, top, ...(tell ? [tell] : []), when, leg, area); body.style.minWidth = "0";
     const right = el("div", {className: "right"}, a);
+    let locked = false;
     if (n != null){
-      const up = el("button", {textContent: "▲", title: "1つ前へ", disabled: n === 0});
-      const down = el("button", {textContent: "▼", title: "1つ後へ", disabled: n === order.length - 1});
+      const k = order[n], m = lockMap();
+      locked = cur.locks.has(k);
+      const up = el("button", {textContent: "▲", title: "1つ前へ", disabled: locked || nextFree(n, -1) < 0});
+      const down = el("button", {textContent: "▼", title: "1つ後へ", disabled: locked || nextFree(n, 1) < 0});
       up.onclick = () => move(n, -1); down.onclick = () => move(n, 1);
       right.append(el("div", {className: "moves"}, up, down));
+      // 何番へ移動（鍵の位置には移せない）
+      const sel = el("select", {id: "to" + k, disabled: locked, title: "何番へ移動するか"});
+      order.forEach((_, p) => { if (p === n || !(p in m)) sel.append(el("option", {value: p, textContent: (p + 1) + "番" + (p === n ? "（今）" : "へ"), selected: p === n})); });
+      sel.onchange = () => moveTo(n, +sel.value);
+      const lk = el("button", {className: "lock" + (locked ? " on" : ""), id: "lock" + k, textContent: locked ? "🔒 固定中" : "🔓 固定する"});
+      lk.onclick = () => toggleLock(k);
+      body.append(el("div", {className: "ctl"}, sel, lk));
     }
-    ol.append(el("li", {}, el("div", {className: "num", textContent: mark}), body, right));
+    ol.append(el("li", {className: locked ? "locked" : ""}, el("div", {className: "num", textContent: mark}), body, right));
     lines.push(mark + ". " + (label ? "[" + label + "] " : "") + addr + "（前から約" + dura(t) + "・" + (d/1000).toFixed(1) + "km）\n   " + mapsDir(prevAddr, addr, []));
     tSum += t; dSum += d;
   };
@@ -605,6 +637,7 @@ function show(start, dest, order, list, dur, dist, pts, end, scroll){
   if (end >= 0) addRow("着", "", "", dest, dur[prevIdx][end], dist[prevIdx][end], pts[end], null, {arrive: clockE, arriveL: clockL, start: clock, late: 0});
   // 入れ替えたときは、最短との差と順番の注意を出す
   const changed = order.some((k, i) => k !== cur.best[i]);
+  $("reset").textContent = cur.locks.size ? "固定以外を最短に並べ直す" : "最短の順番に戻す";
   $("manual").hidden = !changed;
   if (changed){
     const diff = Math.round(clock - finishOf(cur.best));
